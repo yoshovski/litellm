@@ -2525,6 +2525,9 @@ class ConfigGeneralSettings(LiteLLMPydanticObjectBase):
             raise ValueError("Only one mapping is allowed for each baggage key/value, including its any-value fallback")
         return rules
 
+    parse_request_body_like_route: bool = Field(
+        True, strict=True, description="Parse request bodies consistently during authorization and routing."
+    )
     completion_model: str | None = Field(None, description="proxy level default model for all chat completion calls")
     max_in_flight_requests_per_worker: int | None = Field(
         None, gt=0, description="maximum concurrent requests handled by each worker"

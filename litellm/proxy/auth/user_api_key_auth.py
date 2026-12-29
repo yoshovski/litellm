@@ -109,6 +109,8 @@ from litellm.proxy.auth.auth_object_prefetch import (
     prefetch_identity_keys,
 )
 from litellm.proxy.auth.auth_utils import (
+    mark_authentication_failure,
+    refusals_fail_authentication,
     abbreviate_api_key,
     fallback_target_model_name,
     get_end_user_id_from_request_body,
@@ -2298,13 +2300,15 @@ async def _reject_from_headers_before_reading_body(
     parent_otel_span: Final[Span | None] = getattr(request.state, "parent_otel_span", None)
     if cached_key.blocked is True:
         request_data: Final = dict(await _preflight_failure_request_data(request, route, cached_key))
+        blocked_error = ProxyException(
+            message="Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.",
+            type=ProxyErrorTypes.auth_error,
+            param=None,
+            code=status.HTTP_401_UNAUTHORIZED,
+        )
+        mark_authentication_failure(blocked_error)
         await UserAPIKeyAuthExceptionHandler.handle_authentication_error(
-            e=ProxyException(
-                message="Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.",
-                type=ProxyErrorTypes.auth_error,
-                param=None,
-                code=status.HTTP_401_UNAUTHORIZED,
-            ),
+            e=blocked_error,
             request=request,
             request_data=request_data,
             route=route,
@@ -2480,31 +2484,32 @@ async def user_api_key_auth_builder(
     custom_auth_api_key: bool = False
 
     try:
-        with tracer.trace("litellm.proxy.auth.pre_db_read_auth_checks"):
-            await pre_db_read_auth_checks(
-                request_data=request_data,
-                request=request,
+        with refusals_fail_authentication():
+            with tracer.trace("litellm.proxy.auth.pre_db_read_auth_checks"):
+                await pre_db_read_auth_checks(
+                    request_data=request_data,
+                    request=request,
+                    route=route,
+                )
+            pass_through_endpoints: Final[list[dict] | None] = general_settings.get("pass_through_endpoints", None)
+            ## CHECK IF X-LITELM-API-KEY IS PASSED IN - supercedes Authorization header
+            api_key, passed_in_key = get_api_key(
+                custom_litellm_key_header=custom_litellm_key_header,
+                api_key=api_key,
+                azure_api_key_header=azure_api_key_header,
+                anthropic_api_key_header=anthropic_api_key_header,
+                google_ai_studio_api_key_header=google_ai_studio_api_key_header,
+                azure_apim_header=azure_apim_header,
+                pass_through_endpoints=pass_through_endpoints,
                 route=route,
-            )
-        pass_through_endpoints: Final[list[dict] | None] = general_settings.get("pass_through_endpoints", None)
-        ## CHECK IF X-LITELM-API-KEY IS PASSED IN - supercedes Authorization header
-        api_key, passed_in_key = get_api_key(
-            custom_litellm_key_header=custom_litellm_key_header,
-            api_key=api_key,
-            azure_api_key_header=azure_api_key_header,
-            anthropic_api_key_header=anthropic_api_key_header,
-            google_ai_studio_api_key_header=google_ai_studio_api_key_header,
-            azure_apim_header=azure_apim_header,
-            pass_through_endpoints=pass_through_endpoints,
-            route=route,
-            request=request,
-        )
-        custom_litellm_key_header_name: Final = general_settings.get("litellm_key_header_name")
-        if custom_litellm_key_header_name is not None and custom_litellm_key_header_name in request.headers:
-            api_key = get_api_key_from_custom_header(
                 request=request,
-                custom_litellm_key_header_name=custom_litellm_key_header_name,
             )
+            custom_litellm_key_header_name: Final = general_settings.get("litellm_key_header_name")
+            if custom_litellm_key_header_name is not None and custom_litellm_key_header_name in request.headers:
+                api_key = get_api_key_from_custom_header(
+                    request=request,
+                    custom_litellm_key_header_name=custom_litellm_key_header_name,
+                )
 
         if open_telemetry_logger is not None:
             # Reuse the span created by user_api_key_auth (before body parse)
@@ -2515,12 +2520,14 @@ async def user_api_key_auth_builder(
 
         ### USER-DEFINED AUTH FUNCTION ###
         if enterprise_custom_auth is not None:
-            with tracer.trace("litellm.proxy.auth.enterprise_custom_auth"):
-                response = await enterprise_custom_auth(
-                    request=request, api_key=api_key, user_custom_auth=user_custom_auth
-                )
+            with refusals_fail_authentication():
+                with tracer.trace("litellm.proxy.auth.enterprise_custom_auth"):
+                    response = await enterprise_custom_auth(
+                        request=request, api_key=api_key, user_custom_auth=user_custom_auth
+                    )
             if response is not None and isinstance(response, UserAPIKeyAuth):
-                validated = _custom_auth_token_for_this_request(response)
+                with refusals_fail_authentication():
+                    validated = _custom_auth_token_for_this_request(response)
                 if getattr(litellm, "enable_post_custom_auth_checks", False):
                     validated = await _run_post_custom_auth_checks(
                         valid_token=validated,
@@ -2535,8 +2542,9 @@ async def user_api_key_auth_builder(
                 api_key = response
                 custom_auth_api_key = True
         elif user_custom_auth is not None:
-            response = await user_custom_auth(request=request, api_key=api_key)
-            validated = _custom_auth_token_for_this_request(response)
+            with refusals_fail_authentication():
+                response = await user_custom_auth(request=request, api_key=api_key)
+                validated = _custom_auth_token_for_this_request(response)
             if getattr(litellm, "enable_post_custom_auth_checks", False):
                 validated = await _run_post_custom_auth_checks(
                     valid_token=validated,
@@ -2581,18 +2589,21 @@ async def user_api_key_auth_builder(
             from litellm.proxy.proxy_server import premium_user
 
             if premium_user is not True:
-                raise ProxyException(
-                    message="Oauth2 token validation is only available for premium users. "
-                    + CommonProxyErrors.not_premium_user.value,
-                    type=ProxyErrorTypes.auth_error,
-                    param="premium_user",
-                    code=status.HTTP_403_FORBIDDEN,
-                )
+                with refusals_fail_authentication():
+                    raise ProxyException(
+                        message="Oauth2 token validation is only available for premium users. "
+                        + CommonProxyErrors.not_premium_user.value,
+                        type=ProxyErrorTypes.auth_error,
+                        param="premium_user",
+                        code=status.HTTP_403_FORBIDDEN,
+                    )
 
-            return await Oauth2Handler.check_oauth2_token(token=api_key)
+            with refusals_fail_authentication():
+                return await Oauth2Handler.check_oauth2_token(token=api_key)
 
         if general_settings.get("enable_oauth2_proxy_auth", False) is True:
-            return await handle_oauth2_proxy_request(request=request)
+            with refusals_fail_authentication():
+                return await handle_oauth2_proxy_request(request=request)
 
         if general_settings.get("enable_jwt_auth", False) is True:
             is_jwt = jwt_handler.is_jwt(token=api_key)
@@ -2601,12 +2612,13 @@ async def user_api_key_auth_builder(
                 from litellm.proxy.proxy_server import premium_user
 
                 if premium_user is not True:
-                    raise ProxyException(
-                        message=f"JWT Auth is an enterprise only feature. {CommonProxyErrors.not_premium_user.value}",
-                        type=ProxyErrorTypes.auth_error,
-                        param="premium_user",
-                        code=status.HTTP_403_FORBIDDEN,
-                    )
+                    with refusals_fail_authentication():
+                        raise ProxyException(
+                            message=f"JWT Auth is an enterprise only feature. {CommonProxyErrors.not_premium_user.value}",
+                            type=ProxyErrorTypes.auth_error,
+                            param="premium_user",
+                            code=status.HTTP_403_FORBIDDEN,
+                        )
                 # Try JWT-to-Virtual-Key mapping first to avoid
                 # unnecessary DB queries in auth_builder
                 do_standard_jwt_auth = True
@@ -2614,10 +2626,11 @@ async def user_api_key_auth_builder(
                 if jwt_handler.litellm_jwtauth.is_virtual_key_mapping_configured():
                     # Decode JWT to get claims without running full auth_builder
                     jwt_claims: dict | None
-                    if jwt_handler.litellm_jwtauth.oidc_userinfo_enabled and not is_jwt:
-                        jwt_claims = await jwt_handler.get_oidc_userinfo(token=api_key)
-                    else:
-                        jwt_claims = await jwt_handler.auth_jwt(token=api_key)
+                    with refusals_fail_authentication():
+                        if jwt_handler.litellm_jwtauth.oidc_userinfo_enabled and not is_jwt:
+                            jwt_claims = await jwt_handler.get_oidc_userinfo(token=api_key)
+                        else:
+                            jwt_claims = await jwt_handler.auth_jwt(token=api_key)
 
                     from litellm.proxy.agent_endpoints.identity_store import resolve_managed_agent
 
@@ -2625,18 +2638,20 @@ async def user_api_key_auth_builder(
                         jwt_claims
                         and await resolve_managed_agent(jwt_claims, prisma_client, cache=user_api_key_cache) is not None
                     ):
-                        raise HTTPException(
-                            403, "Managed agents require direct JWT authentication without virtual-key mapping"
-                        )
+                        with refusals_fail_authentication():
+                            raise HTTPException(
+                                403, "Managed agents require direct JWT authentication without virtual-key mapping"
+                            )
 
-                    resolve_result: Final = await _resolve_jwt_to_virtual_key(
-                        jwt_claims=jwt_claims,
-                        jwt_handler=jwt_handler,
-                        prisma_client=prisma_client,
-                        user_api_key_cache=user_api_key_cache,
-                        parent_otel_span=parent_otel_span,
-                        proxy_logging_obj=proxy_logging_obj,
-                    )
+                    with refusals_fail_authentication():
+                        resolve_result: Final = await _resolve_jwt_to_virtual_key(
+                            jwt_claims=jwt_claims,
+                            jwt_handler=jwt_handler,
+                            prisma_client=prisma_client,
+                            user_api_key_cache=user_api_key_cache,
+                            parent_otel_span=parent_otel_span,
+                            proxy_logging_obj=proxy_logging_obj,
+                        )
                     if isinstance(resolve_result, UserAPIKeyAuth):
                         mapped_end_user_id: Final = (
                             jwt_handler.get_end_user_id(  # pyright: ignore[reportUnknownMemberType]  # untyped dict token
@@ -2708,10 +2723,11 @@ async def user_api_key_auth_builder(
                         and isinstance(user_object.metadata, dict)
                         and user_object.metadata.get("scim_active") is False
                     ):
-                        raise HTTPException(
-                            status_code=status.HTTP_401_UNAUTHORIZED,
-                            detail=f"User={user_id} has been deactivated via SCIM. Keys owned by this user cannot be used.",
-                        )
+                        with refusals_fail_authentication():
+                            raise HTTPException(
+                                status_code=status.HTTP_401_UNAUTHORIZED,
+                                detail=f"User={user_id} has been deactivated via SCIM. Keys owned by this user cannot be used.",
+                            )
 
                     if is_proxy_admin:
                         # Proxy admins authenticate via auth_builder (full
@@ -2837,44 +2853,45 @@ async def user_api_key_auth_builder(
 
         #### ELSE ####
         ## CHECK PASS-THROUGH ENDPOINTS ##
-        if not custom_auth_api_key:
-            response = await check_api_key_for_custom_headers_or_pass_through_endpoints(
-                request=request,
-                route=route,
-                pass_through_endpoints=pass_through_endpoints,
-                api_key=api_key,
-            )
-            if isinstance(response, str):
-                api_key = response
-            elif isinstance(response, UserAPIKeyAuth):
-                return response
-        if master_key is None:
-            if isinstance(api_key, str):
-                return UserAPIKeyAuth(
+        with refusals_fail_authentication():
+            if not custom_auth_api_key:
+                response = await check_api_key_for_custom_headers_or_pass_through_endpoints(
+                    request=request,
+                    route=route,
+                    pass_through_endpoints=pass_through_endpoints,
                     api_key=api_key,
-                    user_role=LitellmUserRoles.INTERNAL_USER,
-                    parent_otel_span=parent_otel_span,
                 )
-            else:
-                return UserAPIKeyAuth(
-                    user_role=LitellmUserRoles.INTERNAL_USER,
-                    parent_otel_span=parent_otel_span,
+                if isinstance(response, str):
+                    api_key = response
+                elif isinstance(response, UserAPIKeyAuth):
+                    return response
+            if master_key is None:
+                if isinstance(api_key, str):
+                    return UserAPIKeyAuth(
+                        api_key=api_key,
+                        user_role=LitellmUserRoles.INTERNAL_USER,
+                        parent_otel_span=parent_otel_span,
+                    )
+                else:
+                    return UserAPIKeyAuth(
+                        user_role=LitellmUserRoles.INTERNAL_USER,
+                        parent_otel_span=parent_otel_span,
+                    )
+            elif api_key is None:  # only require api key if master key is set
+                raise ProxyException(
+                    message="Authentication Error, No api key passed in.",
+                    type=ProxyErrorTypes.auth_error,
+                    param=None,
+                    code=status.HTTP_401_UNAUTHORIZED,
                 )
-        elif api_key is None:  # only require api key if master key is set
-            raise ProxyException(
-                message="Authentication Error, No api key passed in.",
-                type=ProxyErrorTypes.auth_error,
-                param=None,
-                code=status.HTTP_401_UNAUTHORIZED,
-            )
-        elif api_key == "":
-            # missing 'Bearer ' prefix
-            raise ProxyException(
-                message="Authentication Error, Malformed API Key passed in. Ensure Key has `Bearer ` prefix.",
-                type=ProxyErrorTypes.auth_error,
-                param=None,
-                code=status.HTTP_401_UNAUTHORIZED,
-            )
+            elif api_key == "":
+                # missing 'Bearer ' prefix
+                raise ProxyException(
+                    message="Authentication Error, Malformed API Key passed in. Ensure Key has `Bearer ` prefix.",
+                    type=ProxyErrorTypes.auth_error,
+                    param=None,
+                    code=status.HTTP_401_UNAUTHORIZED,
+                )
 
         if route == "/user/auth":
             if general_settings.get("allow_user_auth", False) is True:
@@ -2987,7 +3004,8 @@ async def user_api_key_auth_builder(
                 and not api_key.startswith("sk-")
                 and get_secret_bool("EXPERIMENTAL_UI_LOGIN") is not False
             ):
-                valid_token = ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(api_key)
+                with refusals_fail_authentication():
+                    valid_token = ExperimentalUIJWTToken.get_key_object_from_ui_hash_key(api_key)
 
         if valid_token is not None and valid_token.is_session_token and prisma_client is not None:
             valid_token = await _refresh_session_token_grants(  # rebind-ok: later checks read this name
@@ -3017,12 +3035,13 @@ async def user_api_key_auth_builder(
                         user_api_key_cache=user_api_key_cache,
                         proxy_logging_obj=proxy_logging_obj,
                     )
-                    raise ProxyException(
-                        message=f"Authentication Error - Expired Key. Key Expiry time {expiry_time} and current time {current_time}",
-                        type=ProxyErrorTypes.expired_key,
-                        code=status.HTTP_401_UNAUTHORIZED,
-                        param=abbreviate_api_key(api_key=api_key),
-                    )
+                    with refusals_fail_authentication():
+                        raise ProxyException(
+                            message=f"Authentication Error - Expired Key. Key Expiry time {expiry_time} and current time {current_time}",
+                            type=ProxyErrorTypes.expired_key,
+                            code=status.HTTP_401_UNAUTHORIZED,
+                            param=abbreviate_api_key(api_key=api_key),
+                        )
             valid_token = update_valid_token_with_end_user_params(
                 valid_token=valid_token, end_user_params=end_user_params
             )
@@ -3061,10 +3080,11 @@ async def user_api_key_auth_builder(
 
         ## VALIDATE MASTER KEY ##
         if not isinstance(master_key, str):
-            raise HTTPException(
-                status_code=500,
-                detail={f"Master key must be a valid string. Current type={type(master_key)}"},
-            )
+            with refusals_fail_authentication():
+                raise HTTPException(
+                    status_code=500,
+                    detail={f"Master key must be a valid string. Current type={type(master_key)}"},
+                )
 
         if is_master_key_valid:
             # Substitute a stable alias for the raw master key so neither the
@@ -3101,67 +3121,68 @@ async def user_api_key_auth_builder(
 
         ## IF it's not a master key
         ## Route should not be in master_key_only_routes
-        if route in LiteLLMRoutes.master_key_only_routes.value:
-            raise ProxyException(
-                message=f"Authentication Error, Tried to access route={route}, which is only for MASTER KEY",
-                type=ProxyErrorTypes.auth_error,
-                param=None,
-                code=status.HTTP_401_UNAUTHORIZED,
-            )
+        with refusals_fail_authentication():
+            if route in LiteLLMRoutes.master_key_only_routes.value:
+                raise ProxyException(
+                    message=f"Authentication Error, Tried to access route={route}, which is only for MASTER KEY",
+                    type=ProxyErrorTypes.auth_error,
+                    param=None,
+                    code=status.HTTP_401_UNAUTHORIZED,
+                )
 
-        ## Check DB
+            ## Check DB
 
-        if (
-            prisma_client is None
-        ):  # if both master key + user key submitted, and user key != master key, and no db connected, raise an error
-            raise ProxyException(
-                message="No connected db.",
-                type=ProxyErrorTypes.no_db_connection,
-                code=400,
-                param=None,
-            )
+            if (
+                prisma_client is None
+            ):  # if both master key + user key submitted, and user key != master key, and no db connected, raise an error
+                raise ProxyException(
+                    message="No connected db.",
+                    type=ProxyErrorTypes.no_db_connection,
+                    code=400,
+                    param=None,
+                )
 
-        if valid_token is None:
-            if isinstance(api_key, str):  # if generated token, make sure it starts with sk-.
-                _masked_key: Final = f"{api_key[:4]}****{api_key[-4:]}" if len(api_key) > 8 else "****"
-                if not api_key.startswith("sk-"):
-                    _hint = _JWT_AUTH_DISABLED_HINT if not enable_jwt_auth and JWTHandler.is_jwt(token=api_key) else ""
-                    _malformed_key_error = HTTPException(
-                        status_code=status.HTTP_401_UNAUTHORIZED,
-                        detail=(
-                            f"{INVALID_VIRTUAL_KEY_ERROR_MESSAGE}. Received={_masked_key}, "
-                            f"expected to start with 'sk-'.{_hint}"
-                        ),
-                    )  # prevent token hashes from being used
-                    # Stamp provenance here so log routing classifies this 401 by
-                    # where it was raised, never by its message text.
-                    setattr(_malformed_key_error, INVALID_VIRTUAL_KEY_ERROR_MARKER, True)
-                    raise _malformed_key_error
-            else:
-                verbose_logger.warning(
-                    "litellm.proxy.proxy_server.user_api_key_auth(): Warning - Key is not a string. Got type={}".format(
-                        type(api_key) if api_key is not None else "None"
+            if valid_token is None:
+                if isinstance(api_key, str):  # if generated token, make sure it starts with sk-.
+                    _masked_key: Final = f"{api_key[:4]}****{api_key[-4:]}" if len(api_key) > 8 else "****"
+                    if not api_key.startswith("sk-"):
+                        _hint = _JWT_AUTH_DISABLED_HINT if not enable_jwt_auth and JWTHandler.is_jwt(token=api_key) else ""
+                        _malformed_key_error = HTTPException(
+                            status_code=status.HTTP_401_UNAUTHORIZED,
+                            detail=(
+                                f"{INVALID_VIRTUAL_KEY_ERROR_MESSAGE}. Received={_masked_key}, "
+                                f"expected to start with 'sk-'.{_hint}"
+                            ),
+                        )  # prevent token hashes from being used
+                        # Stamp provenance here so log routing classifies this 401 by
+                        # where it was raised, never by its message text.
+                        setattr(_malformed_key_error, INVALID_VIRTUAL_KEY_ERROR_MARKER, True)
+                        raise _malformed_key_error
+                else:
+                    verbose_logger.warning(
+                        "litellm.proxy.proxy_server.user_api_key_auth(): Warning - Key is not a string. Got type={}".format(
+                            type(api_key) if api_key is not None else "None"
+                        )
                     )
-                )
-            if api_key.startswith("sk-"):
-                api_key = hash_token(token=api_key)
+                if api_key.startswith("sk-"):
+                    api_key = hash_token(token=api_key)
 
-            with tracer.trace("litellm.proxy.auth.get_key_object_from_db"):
-                valid_token = IdentityStore.key_from_principal(
-                    await IdentityStore(
-                        prisma_client,
-                        user_api_key_cache,
-                        parent_otel_span=parent_otel_span,
-                        proxy_logging_obj=proxy_logging_obj,
-                    ).resolve(hashed_token=api_key)
-                )
-            # update end-user params on valid token
-            # These can change per request - it's important to update them here
-            valid_token.end_user_id = end_user_params.get("end_user_id")
-            valid_token.end_user_tpm_limit = end_user_params.get("end_user_tpm_limit")
-            valid_token.end_user_rpm_limit = end_user_params.get("end_user_rpm_limit")
-            valid_token.end_user_tpd_limit = end_user_params.get("end_user_tpd_limit")
-            valid_token.allowed_model_region = end_user_params.get("allowed_model_region")
+                with tracer.trace("litellm.proxy.auth.get_key_object_from_db"):
+                    valid_token = IdentityStore.key_from_principal(
+                        await IdentityStore(
+                            prisma_client,
+                            user_api_key_cache,
+                            parent_otel_span=parent_otel_span,
+                            proxy_logging_obj=proxy_logging_obj,
+                        ).resolve(hashed_token=api_key)
+                    )
+                # update end-user params on valid token
+                # These can change per request - it's important to update them here
+                valid_token.end_user_id = end_user_params.get("end_user_id")
+                valid_token.end_user_tpm_limit = end_user_params.get("end_user_tpm_limit")
+                valid_token.end_user_rpm_limit = end_user_params.get("end_user_rpm_limit")
+                valid_token.end_user_tpd_limit = end_user_params.get("end_user_tpd_limit")
+                valid_token.allowed_model_region = end_user_params.get("allowed_model_region")
 
         return await validate_resolved_virtual_key(
             request=request,
@@ -3235,20 +3256,13 @@ async def validate_resolved_virtual_key(  # noqa: C901  # Preserve ordering of e
 
         ## base case ## key is disabled
         if valid_token.blocked is True:
-            raise ProxyException(
-                message="Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.",
-                type=ProxyErrorTypes.auth_error,
-                param=None,
-                code=status.HTTP_401_UNAUTHORIZED,
-            )
-        await enforce_key_and_fallback_model_access(
-            valid_token=valid_token,
-            request_data=request_data,
-            route=route,
-            request=request,
-            llm_model_list=llm_model_list,
-            llm_router=llm_router,
-        )
+            with refusals_fail_authentication():
+                raise ProxyException(
+                    message="Authentication Error, Key is blocked. Update via `/key/unblock` if you're an admin.",
+                    type=ProxyErrorTypes.auth_error,
+                    param=None,
+                    code=status.HTTP_401_UNAUTHORIZED,
+                )
         await _prefetch_referenced_auth_objects(
             valid_token, end_user_id=end_user_id, user_api_key_cache=user_api_key_cache, prisma_client=prisma_client
         )
@@ -3283,15 +3297,47 @@ async def validate_resolved_virtual_key(  # noqa: C901  # Preserve ordering of e
                 and isinstance(user_obj.metadata, dict)
                 and user_obj.metadata.get("scim_active") is False
             ):
-                raise ProxyException(
-                    message=(
-                        f"Authentication Error, User={valid_token.user_id} has been deactivated via SCIM. "
-                        "Keys owned by this user cannot be used."
-                    ),
-                    type=ProxyErrorTypes.auth_error,
-                    param=None,
-                    code=status.HTTP_401_UNAUTHORIZED,
-                )
+                with refusals_fail_authentication():
+                    raise ProxyException(
+                        message=(
+                            f"Authentication Error, User={valid_token.user_id} has been deactivated via SCIM. "
+                            "Keys owned by this user cannot be used."
+                        ),
+                        type=ProxyErrorTypes.auth_error,
+                        param=None,
+                        code=status.HTTP_401_UNAUTHORIZED,
+                    )
+
+        # Check expiry before model authorization so invalid credentials never create a spend row.
+        if valid_token.expires is not None:
+            current_time = datetime.now(timezone.utc)
+            if isinstance(valid_token.expires, datetime):
+                expiry_time = valid_token.expires
+            else:
+                expiry_time = datetime.fromisoformat(valid_token.expires)
+            if expiry_time.tzinfo is None or expiry_time.tzinfo.utcoffset(expiry_time) is None:
+                expiry_time = expiry_time.replace(tzinfo=timezone.utc)
+            verbose_proxy_logger.debug(
+                "Checking if token expired, expiry time %s and current time %s", expiry_time, current_time
+            )
+            if expiry_time < current_time:
+                # Token exists but is expired.
+                with refusals_fail_authentication():
+                    raise ProxyException(
+                        message=f"Authentication Error - Expired Key. Key Expiry time {expiry_time} and current time {current_time}",
+                        type=ProxyErrorTypes.expired_key,
+                        code=status.HTTP_401_UNAUTHORIZED,
+                        param=abbreviate_api_key(api_key=api_key),
+                    )
+
+        await enforce_key_and_fallback_model_access(
+            valid_token=valid_token,
+            request_data=request_data,
+            route=route,
+            request=request,
+            llm_model_list=llm_model_list,
+            llm_router=llm_router,
+        )
 
         # Check 2a. Check if model has zero cost - if so, skip all budget checks
         model = _get_model_from_request_context(
@@ -3374,27 +3420,6 @@ async def validate_resolved_virtual_key(  # noqa: C901  # Preserve ordering of e
                                 entity_type=Litellm_EntityType.TEAM_MEMBER.value,
                                 entity_id=_entity_id,
                             )
-
-        # Check 3. If token is expired
-        if valid_token.expires is not None:
-            current_time = datetime.now(timezone.utc)
-            if isinstance(valid_token.expires, datetime):
-                expiry_time = valid_token.expires
-            else:
-                expiry_time = datetime.fromisoformat(valid_token.expires)
-            if expiry_time.tzinfo is None or expiry_time.tzinfo.utcoffset(expiry_time) is None:
-                expiry_time = expiry_time.replace(tzinfo=timezone.utc)
-            verbose_proxy_logger.debug(
-                "Checking if token expired, expiry time %s and current time %s", expiry_time, current_time
-            )
-            if expiry_time < current_time:
-                # Token exists but is expired.
-                raise ProxyException(
-                    message=f"Authentication Error - Expired Key. Key Expiry time {expiry_time} and current time {current_time}",
-                    type=ProxyErrorTypes.expired_key,
-                    code=status.HTTP_401_UNAUTHORIZED,
-                    param=abbreviate_api_key(api_key=api_key),
-                )
 
         if not skip_budget_checks:
             with tracer.trace("litellm.proxy.auth.budget_checks"):
@@ -3562,9 +3587,11 @@ async def validate_resolved_virtual_key(  # noqa: C901  # Preserve ordering of e
                 )
         # Token passed all checks
         if valid_token is None:
-            raise HTTPException(401, detail="Invalid API key")
+            with refusals_fail_authentication():
+                raise HTTPException(401, detail="Invalid API key")
         if valid_token.token is None:
-            raise HTTPException(401, detail="Invalid API key, no token associated")
+            with refusals_fail_authentication():
+                raise HTTPException(401, detail="Invalid API key, no token associated")
         api_key = valid_token.token
 
         valid_token_dict = valid_token.model_dump(exclude_none=True)
@@ -3586,12 +3613,13 @@ async def validate_resolved_virtual_key(  # noqa: C901  # Preserve ordering of e
 
     if valid_token is None:
         # No token was found when looking up in the DB
-        raise ProxyException(
-            message="Authentication Error, Invalid proxy server token passed",
-            type=ProxyErrorTypes.auth_error,
-            param=None,
-            code=status.HTTP_401_UNAUTHORIZED,
-        )
+        with refusals_fail_authentication():
+            raise ProxyException(
+                message="Authentication Error, Invalid proxy server token passed",
+                type=ProxyErrorTypes.auth_error,
+                param=None,
+                code=status.HTTP_401_UNAUTHORIZED,
+            )
     if valid_token_dict is not None:
         virtual_key_auth_obj: Final = await _return_user_api_key_auth_obj(
             user_obj=user_obj,
@@ -4985,12 +5013,13 @@ async def _run_post_custom_auth_checks(
         if expiry_time.tzinfo is None or expiry_time.tzinfo.utcoffset(expiry_time) is None:
             expiry_time = expiry_time.replace(tzinfo=timezone.utc)
         if expiry_time < current_time:
-            raise ProxyException(
-                message=f"Authentication Error - Expired Key. Key Expiry time {expiry_time} and current time {current_time}",
-                type=ProxyErrorTypes.expired_key,
-                code=status.HTTP_401_UNAUTHORIZED,
-                param=(abbreviate_api_key(api_key=valid_token.token) if valid_token.token else ""),
-            )
+            with refusals_fail_authentication():
+                raise ProxyException(
+                    message=f"Authentication Error - Expired Key. Key Expiry time {expiry_time} and current time {current_time}",
+                    type=ProxyErrorTypes.expired_key,
+                    code=status.HTTP_401_UNAUTHORIZED,
+                    param=(abbreviate_api_key(api_key=valid_token.token) if valid_token.token else ""),
+                )
 
     if general_settings.get("custom_auth_run_common_checks", False):
         await enforce_key_and_fallback_model_access(
