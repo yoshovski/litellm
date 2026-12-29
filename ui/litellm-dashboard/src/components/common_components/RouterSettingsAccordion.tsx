@@ -5,7 +5,12 @@ import { useQuery } from "@tanstack/react-query";
 import { useDebouncedCallback } from "@tanstack/react-pacer/debouncer";
 import { getRouterSettingsCall } from "../networking";
 import RouterSettingsForm, { RouterSettingsFormValue } from "../router_settings/RouterSettingsForm";
-import { Fallbacks } from "../Settings/RouterSettings/Fallbacks/AddFallbacks";
+import {
+  canEditChain,
+  restoreTargets,
+  targetName,
+  type Fallbacks,
+} from "../Settings/RouterSettings/Fallbacks/fallbackTargets";
 import { FallbackSelectionForm } from "../Settings/RouterSettings/Fallbacks/FallbackSelectionForm";
 import { FallbackGroup } from "../Settings/RouterSettings/Fallbacks/FallbackGroupConfig";
 import { fetchAvailableModels, fetchAvailableModelsForTeam, ModelGroup } from "@/components/llm_calls/fetch_models";
@@ -90,21 +95,29 @@ const RouterSettingsAccordion = forwardRef<RouterSettingsAccordionRef, RouterSet
         ];
       }
       return fallbacks.map((entry, index) => {
-        const [primaryModel, fallbackModels] = Object.entries(entry)[0];
+        const [primaryModel, fallbackModels] = Object.entries(entry ?? {})[0] ?? [null, []];
         return {
           id: (index + 1).toString(),
           primaryModel: primaryModel || null,
-          fallbackModels: fallbackModels || [],
+          fallbackModels: canEditChain(fallbackModels) ? fallbackModels.map(targetName) : [],
         };
       });
     };
 
     // Convert groups format to fallbacks format
     const groupsToFallbacks = (groups: FallbackGroup[]): Fallbacks => {
+      if (
+        fallbacks.some((entry) => !entry || Object.keys(entry).length !== 1 || !canEditChain(Object.values(entry)[0]))
+      ) {
+        return fallbacks;
+      }
       return groups
         .filter((g) => g.primaryModel && g.fallbackModels.length > 0)
         .map((g) => ({
-          [g.primaryModel!]: g.fallbackModels,
+          [g.primaryModel!]: restoreTargets(
+            g.fallbackModels,
+            fallbacks.find((row) => Object.hasOwn(row, g.primaryModel!))?.[g.primaryModel!] ?? [],
+          ),
         }));
     };
 

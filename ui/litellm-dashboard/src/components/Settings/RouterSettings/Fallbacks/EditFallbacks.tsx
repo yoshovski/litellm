@@ -14,8 +14,8 @@ import { toast } from "@/lib/toast";
 import { AddFallbacksModal } from "./AddFallbacksModal";
 import { FallbackGroup, FallbackGroupConfig } from "./FallbackGroupConfig";
 
-export type FallbackEntry = { [modelName: string]: string[] };
-export type Fallbacks = FallbackEntry[];
+import { restoreTargets, canEditChain, targetName, type FallbackEntry, type Fallbacks } from "./fallbackTargets";
+export type { FallbackEntry, Fallbacks } from "./fallbackTargets";
 
 interface EditFallbacksProps {
   accessToken: string;
@@ -31,7 +31,7 @@ const toGroup = (entry: FallbackEntry): FallbackGroup => {
   return {
     id: "edit",
     primaryModel,
-    fallbackModels: primaryModel ? [...(entry[primaryModel] ?? [])] : [],
+    fallbackModels: primaryModel && canEditChain(entry[primaryModel]) ? entry[primaryModel].map(targetName) : [],
   };
 };
 
@@ -60,12 +60,13 @@ export default function EditFallbacks({
 
   const handleSave = async () => {
     const primaryModel = group.primaryModel;
-    if (!primaryModel) {
+    if (!primaryModel || !canEditChain(fallbackEntry[primaryModel])) {
       return;
     }
 
+    const targets = restoreTargets(group.fallbackModels, fallbackEntry[primaryModel]);
     const updatedFallbacks = (value || []).map((entry) =>
-      primaryModel in entry ? { ...entry, [primaryModel]: group.fallbackModels } : entry,
+      primaryModel in entry ? { ...entry, [primaryModel]: targets } : entry,
     );
 
     setIsSaving(true);

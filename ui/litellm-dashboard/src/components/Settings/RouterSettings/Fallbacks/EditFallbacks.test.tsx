@@ -47,6 +47,17 @@ describe("EditFallbacks", () => {
     ]);
   });
 
+  it("preserves the original target options when removing another model", async () => {
+    const user = userEvent.setup();
+    const target = { model: "claude-3-opus", reasoning_effort: "none", temperature: null, timeout: 30 };
+    const entry = { "gpt-4": ["gpt-3.5-turbo", target] };
+    const { onChange } = setup({ fallbackEntry: entry, value: [entry, value[1]] });
+    const chain = await screen.findByRole("list", { name: "Fallback chain" });
+    await user.click(within(chain).getByRole("button", { name: "Remove gpt-3.5-turbo" }));
+    await user.click(screen.getByRole("button", { name: /save changes/i }));
+    await waitFor(() => expect(onChange).toHaveBeenCalledWith([{ "gpt-4": [target] }, value[1]]));
+  });
+
   it("prefills the existing fallback chain for the primary model", async () => {
     setup();
     const chain = await screen.findByRole("list", { name: "Fallback chain" });
