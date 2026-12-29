@@ -15,8 +15,8 @@ import { AddFallbacksModal } from "./AddFallbacksModal";
 import { FallbackGroup } from "./FallbackGroupConfig";
 import { FallbackSelectionForm } from "./FallbackSelectionForm";
 
-export type FallbackEntry = { [modelName: string]: string[] };
-export type Fallbacks = FallbackEntry[];
+import type { Fallbacks } from "./fallbackTargets";
+export type { FallbackEntry, Fallbacks } from "./fallbackTargets";
 
 interface AddFallbacksProps {
   accessToken: string;

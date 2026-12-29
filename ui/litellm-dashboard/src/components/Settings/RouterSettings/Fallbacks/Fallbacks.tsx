@@ -21,8 +21,14 @@ import { isProxyAdminRole } from "@/utils/roles";
 import AddFallbacks from "./AddFallbacks";
 import EditFallbacks from "./EditFallbacks";
 
-type FallbackEntry = { [modelName: string]: string[] };
-type Fallbacks = FallbackEntry[];
+import {
+  canEditChain,
+  targetName,
+  targetSummary,
+  type FallbackTarget,
+  type FallbackEntry,
+  type Fallbacks,
+} from "./fallbackTargets";
 
 const modelCardClass =
   "inline-flex items-center gap-2 px-2.5 py-1 rounded-md border border-border bg-muted text-sm font-medium text-foreground shrink-0";
@@ -41,18 +47,22 @@ function renderModelNameCell(modelName: string, getProviderFromModel?: (modelNam
 
 function renderFallbacksChain(
   _primaryModel: string,
-  fallbackModels: string[],
+  fallbackModels: FallbackTarget[],
   getProviderFromModel?: (modelName: string) => string,
 ): React.ReactNode {
   const list = Array.isArray(fallbackModels) ? fallbackModels : [];
   if (list.length === 0) return null;
 
-  const ChainCard = ({ modelName }: { modelName: string }) => {
+  const ChainCard = ({ target }: { target: FallbackTarget }) => {
+    const modelName = targetName(target);
+    if (!modelName) return <span className="text-muted-foreground">—</span>;
+    const summary = targetSummary(target);
     const provider = getProviderFromModel?.(modelName) ?? modelName;
     return (
       <span className={modelCardClass}>
         <ProviderLogo provider={provider} className="w-4 h-4 shrink-0" />
         <span className="break-words">{modelName}</span>
+        {summary && <span className="text-xs text-muted-foreground">{summary}</span>}
       </span>
     );
   };
@@ -63,13 +73,13 @@ function renderFallbacksChain(
       </span>
       <span className="flex flex-wrap items-start gap-1 min-w-0">
         {list.map((model, i) => (
-          <React.Fragment key={model}>
+          <React.Fragment key={`${targetName(model)}-${i}`}>
             {i > 0 && (
               <span className={`${iconWrapperClass} text-muted-foreground`}>
                 <ArrowRight className="h-3 w-3 shrink-0" />
               </span>
             )}
-            <ChainCard modelName={model} />
+            <ChainCard target={model} />
           </React.Fragment>
         ))}
       </span>
@@ -311,7 +321,7 @@ const Fallbacks: React.FC<FallbacksProps> = ({ accessToken, userRole, userID }) 
 
           <TableBody>
             {routerSettings["fallbacks"].map((item: FallbackEntry, index: number) =>
-              Object.entries(item).map(([key, value]) => (
+              Object.entries(item ?? {}).map(([key, value]) => (
                 <TableRow key={index.toString() + key}>
                   <TableCell className="align-top whitespace-normal">
                     {renderModelNameCell(key, getProviderFromModel)}
@@ -342,9 +352,14 @@ const Fallbacks: React.FC<FallbacksProps> = ({ accessToken, userRole, userID }) 
                                 data-testid="edit-fallback-button"
                                 role="button"
                                 tabIndex={0}
-                                aria-disabled={!canWrite}
-                                onClick={() => canWrite && handleEditClick(item)}
-                                onKeyDown={(e) => canWrite && e.key === "Enter" && handleEditClick(item)}
+                                aria-disabled={!canWrite || !canEditChain(value)}
+                                onClick={() => canWrite && canEditChain(value) && handleEditClick({ [key]: value })}
+                                onKeyDown={(e) =>
+                                  canWrite &&
+                                  canEditChain(value) &&
+                                  e.key === "Enter" &&
+                                  handleEditClick({ [key]: value })
+                                }
                                 className={writeActionClass("hover:text-info")}
                               />
                             }

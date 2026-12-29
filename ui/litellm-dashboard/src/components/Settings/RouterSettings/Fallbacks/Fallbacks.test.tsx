@@ -117,6 +117,19 @@ describe("Fallbacks", () => {
     ]);
   });
 
+  it("renders mixed targets, exposes only routing options and guards malformed chains", async () => {
+    const target = { model: "backup", reasoning_effort: "none", timeout: 30, num_retries: 0, custom: "private" };
+    vi.mocked(networkingModule.getCallbacksCall).mockResolvedValue({
+      router_settings: { fallbacks: [{ primary: ["plain", target] }, { broken: [null, { model: 42 }] }] },
+    });
+    renderWithQueryClient(<Fallbacks {...defaultProps} />);
+    expect(await screen.findByText("backup")).toBeInTheDocument();
+    expect(screen.getByText("plain")).toBeInTheDocument();
+    expect(screen.getByText("reasoning_effort=none · timeout=30 · num_retries=0")).toBeInTheDocument();
+    expect(screen.queryByText(/private/)).not.toBeInTheDocument();
+    expect(screen.getAllByTestId("edit-fallback-button")[1]).toHaveAttribute("aria-disabled", "true");
+  });
+
   it("should render the component", async () => {
     renderWithQueryClient(<Fallbacks {...defaultProps} />);
 
